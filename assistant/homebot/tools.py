@@ -65,7 +65,7 @@ TOOLS: list[ChatCompletionToolParam] = [
             "action": {"type": "string", "enum": ["turn_on", "turn_off", "toggle"]},
             "brightness_pct": {"type": "integer", "description": "1 to 100"},
             "color": {"type": "string", "description": "A CSS colour name, e.g. red, blue, orange, purple"},
-            "kelvin": {"type": "integer", "description": "White temperature, 2200 (warm) to 6500 (cool). Defaults to 6500"},
+            "kelvin": {"type": "integer", "description": "White temperature, 2200 (warm) to 6500 (cool). Defaults to 6500 unless only brightness is set"},
         },
         optional=("brightness_pct", "color", "kelvin"),
     ),
@@ -209,7 +209,9 @@ class Toolbox:
                 raise ToolError("brightness_pct must be between 1 and 100")
             payload["brightness_pct"] = brightness_pct
         # Plain "on" or "white" means cool white; otherwise bulbs resume their last (often warm) setting.
-        if domain == "light" and action == "turn_on" and kelvin is None and str(color or "white").lower() == "white":
+        # A brightness-only change keeps the current colour, so dimming a warm light stays warm.
+        plain_on = color is None and brightness_pct is None
+        if domain == "light" and action == "turn_on" and kelvin is None and (plain_on or str(color).lower() == "white"):
             color, kelvin = None, 6500
         if color is not None and kelvin is not None:
             raise ToolError("Use either color or kelvin, not both")
