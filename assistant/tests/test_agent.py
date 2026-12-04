@@ -93,6 +93,16 @@ def test_lights_act_at_once_with_colour_and_brightness() -> None:
     assert json.loads(request.content) == {"entity_id": "light.hall", "brightness_pct": 40, "color_name": "lightblue"}
 
 
+@pytest.mark.parametrize("extra", [{}, {"color": "White"}, {"brightness_pct": 40}])
+def test_lights_turn_on_cool_white_by_default(extra: dict[str, object]) -> None:
+    call = _tool_call("ha_control", {"entity_id": "light.hall", "action": "turn_on", **extra})
+    agent, _, requests = _agent([_reply(tool_calls=[call]), _reply("On.")])
+    asyncio.run(agent.handle("telegram:1", "turn on the light"))
+    [request] = requests
+    assert json.loads(request.content)["color_temp_kelvin"] == 6500
+    assert "color_name" not in json.loads(request.content)
+
+
 def test_risky_tool_waits_for_yes() -> None:
     call = _tool_call("adguard_pause", {"minutes": 10})
     agent, llm, requests = _agent([_reply(tool_calls=[call]), _reply("Paused.")])
