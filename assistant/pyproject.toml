@@ -1,18 +1,31 @@
 [project]
 name = "homebot"
 version = "0.1.0"
-description = "Ivy, a home server assistant on Telegram and Discord, driven by any OpenAI-compatible model"
+description = "Home server assistant on Telegram and Discord, powered by Claude"
 requires-python = ">=3.13"
 dependencies = [
     "aiohttp>=3.14.5",
+    # faster-whisper passes metadata_errors to av.open, which PyAV 16 removed.
+    "anthropic>=2.14",
+    "av>=14,<16",
     "discord-py>=2.7.1",
-    "faster-whisper>=1.2.1",
+    "faster-whisper>=1.2",
     "httpx>=0.28.1",
     "kokoro-onnx>=0.4",
+    "mcp>=2.3.0",
     "numpy>=2.5.4",
     "openai>=3.36.1",
+    "piper-tts>=1.8.0",
     "psutil>=7.2.2",
     "python-telegram-bot>=22.8",
+]
+
+[project.optional-dependencies]
+# Whisper on an NVIDIA GPU (the laptop: WHISPER_DEVICE=cuda). CTranslate2 needs CUDA 12's cuBLAS and
+# cuDNN 9 whatever CUDA the system has; the server's image doesn't install this.
+gpu = [
+    "nvidia-cublas-cu12>=12.4,<13",
+    "nvidia-cudnn-cu12>=9,<10",
 ]
 
 [dependency-groups]

@@ -1,194 +1,241 @@
-"""Ivy on a speaker: Whisper listens for her name, the agent answers, and Kokoro speaks.
+"""Ivy's voice and ears on the server: Piper speaks, Whisper transcribes voice notes.
 
-Audio goes through pacat (PulseAudio's client; PipeWire serves the same protocol). Everything
-runs locally: room speech is transcribed on the server, and only a request that starts with
-the wake word reaches the LLM.
-
-There is no separate wake-word model: off-the-shelf ones barely recognised the owner's voice,
-while Whisper heard "Ivy" fine. The cost is that every sentence said in the room is transcribed.
+Models are downloaded once into the data folder: Piper's from its voice collection, Whisper's from
+its model hub.
 """
 
 import asyncio
+import io
 import logging
 import re
-import unicodedata
+import wave
 from pathlib import Path
 
-import httpx
-import numpy as np
-from faster_whisper import WhisperModel
-from faster_whisper.vad import VadOptions, get_speech_timestamps
-from kokoro_onnx import Kokoro
+from typing import TYPE_CHECKING
 
-from .agent import Agent
-from .config import Config
+import av
+import httpx
+
+if TYPE_CHECKING:
+    import numpy as np
 
 log = logging.getLogger(__name__)
 
-CHAT_KEY = "voice:speaker"
-RATE = 16000
-CHUNK = 1280  # 80 ms of audio per read
-VAD_EVERY = 5  # chunks between speech checks (400 ms)
-LEAD_CHUNKS = 5  # kept while nobody speaks, so the first word isn't cut off
-MAX_CHUNKS = 125  # 10 s cap on one sentence
-END_SILENCE = int(0.8 * RATE)  # quiet after speech that ends a sentence
-NO_REPLY_CHUNKS = 32  # after the chime, give up this soon (2.5 s) if nobody speaks
-
-# Kokoro sounds far more natural than Piper, at a few times the CPU. "Heart" is an American voice.
-KOKORO_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
-KOKORO_MODEL, KOKORO_VOICES = "kokoro-v1.0.onnx", "voices-v1.0.bin"
-KOKORO_VOICE = "af_heart"
-WHISPER_MODEL = "base.en"
-
-_t = np.arange(int(0.15 * RATE)) / RATE
-CHIME = (np.sin(2 * np.pi * 880 * _t) * np.hanning(_t.size) * 8000).astype(np.int16).tobytes()
+# Pinned to a release of the collection, so a voice can't change under us.
+VOICES_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
+VOICE_NAME = re.compile(r"^([a-z]{2,3})_([A-Z]{2})-([a-z0-9_]+)-(x_low|low|medium|high)$")
+MAX_SPEECH = 1500  # characters spoken per request: a long reply is cut, not queued
+# Whisper "base" transcribes about in real time on the server's old CPU; "small" is over 3x slower.
+WHISPER_MODEL = "base"
 
 
-def speech_end(audio: np.ndarray) -> int | None:
-    """Where the last speech in `audio` ends, or None if there is none."""
-    # The default min_silence_duration_ms (2 s) would keep the last segment open past END_SILENCE;
-    # min_speech_duration_ms skips clicks and coughs.
-    options = VadOptions(min_silence_duration_ms=300, min_speech_duration_ms=250, speech_pad_ms=0)
-    speech = get_speech_timestamps(audio.astype(np.float32) / 32768, options)
-    return speech[-1]["end"] if speech else None
+class VoiceError(Exception):
+    """Speech is unavailable; the app falls back to the phone's own voice."""
 
 
-def addressed(text: str, wake_word: str) -> str | None:
-    """The request if `text` starts with the wake word ("Ivy, ..." or "Hey Ivy, ..."), else None."""
-    match = re.match(rf"\W*(?:(?:hey|hi|ok|okay)\W+)?{re.escape(wake_word)}\b\W*", text, re.IGNORECASE)
-    return text[match.end() :].strip() if match else None
+class Piper:
+    """The voices the app may ask for. The first is the default; each loads the first time it's used."""
 
+    def __init__(self, folder: Path, voices: tuple[str, ...], http: httpx.AsyncClient) -> None:
+        bad = [v for v in voices if not VOICE_NAME.match(v)]
+        if not voices or bad:
+            raise ValueError(f"PIPER_VOICES must be Piper voice names like en_US-lessac-medium, got {bad or voices}")
+        self.folder = folder
+        self.voices = voices
+        self.http = http
+        self._loaded: dict[str, object] = {}  # piper.PiperVoice, imported lazily: it pulls in onnxruntime
+        self._lock = asyncio.Lock()
 
-def question(actions: list[str]) -> str:
-    """A short spoken yes/no question for actions waiting to be confirmed."""
-    return "Do you want to " + " and ".join(a[:1].lower() + a[1:] for a in actions) + "?"
+    async def warm(self) -> None:
+        """Downloads and loads the default voice ahead of the first reply, which would otherwise wait."""
+        await self._load(self.voices[0])
 
+    async def speak(self, text: str, voice: str | None = None) -> bytes:
+        """The text as a WAV file, in [voice] or the default one."""
+        name = voice or self.voices[0]
+        if name not in self.voices:
+            raise ValueError(f"{name} isn't one of this server's voices: {', '.join(self.voices)}")
+        loaded = await self._load(name)
+        return await asyncio.to_thread(_synthesize, loaded, text[:MAX_SPEECH])
 
-def _fetch(url: str, path: Path) -> None:
-    if path.exists():
-        return
-    log.info("downloading %s", url)
-    part = path.with_name(path.name + ".part")
-    with httpx.stream("GET", url, follow_redirects=True, timeout=60) as r:
-        r.raise_for_status()
-        with part.open("wb") as f:
-            for block in r.iter_bytes():
-                f.write(block)
-    part.rename(path)
+    async def _load(self, name: str) -> object:
+        async with self._lock:  # one download and one load, however many requests arrive at once
+            if name not in self._loaded:
+                model = self.folder / f"{name}.onnx"
+                if not model.exists() or not model.with_suffix(".onnx.json").exists():
+                    await self._download(name, model)
+                from piper import PiperVoice
 
+                self._loaded[name] = await asyncio.to_thread(PiperVoice.load, str(model))
+                log.info("Piper voice %s loaded", name)
+            return self._loaded[name]
 
-class VoiceChannel:
-    def __init__(self, cfg: Config, agent: Agent) -> None:
-        models = Path(cfg.voice_dir)
-        models.mkdir(parents=True, exist_ok=True)
-        for name in (KOKORO_VOICES, KOKORO_MODEL):
-            _fetch(KOKORO_URL + name, models / name)
-
-        self.whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8", download_root=str(models / "whisper"))
-        self.kokoro = Kokoro(str(models / KOKORO_MODEL), str(models / KOKORO_VOICES))
-        self.agent = agent
-        self.wake_word = cfg.voice_wake_word
-        # Without this hint Whisper often hears "Ivy, turn" as "I return". It sometimes echoes the
-        # hint into other speech, but an echo only counts if it starts with the wake word, and the
-        # worst it can do then is switch a light on.
-        self.hint = f"{cfg.voice_wake_word.capitalize()}, turn on the light."
-        self.source = ["--device", cfg.voice_source] if cfg.voice_source else []
-        self.sink = ["--device", cfg.voice_sink] if cfg.voice_sink else []
-        self._chunks: asyncio.Queue[np.ndarray] = asyncio.Queue()
-        self._speaker = asyncio.Lock()
-
-    async def run(self) -> None:
-        await asyncio.gather(self._record(), self._converse())
-
-    async def send(self, chat_id: str, text: str) -> None:
-        await self.say(text)
-
-    async def say(self, text: str) -> None:
-        # Kokoro would read markdown out ("asterisk asterisk"), and emoji like ⏰ have no sound.
-        spoken = "".join(c for c in text if c not in "*#_`" and unicodedata.category(c) != "So")
-
-        def synthesize() -> tuple[bytes, int]:
-            audio, rate = self.kokoro.create(spoken, voice=KOKORO_VOICE, lang="en-us")
-            return (np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes(), rate
-
-        await self._play(*await asyncio.to_thread(synthesize))
-
-    async def _record(self) -> None:
-        cmd = ["pacat", "--record", "--raw", "--format=s16le", f"--rate={RATE}", "--channels=1", "--latency-msec=80", *self.source]
-        while True:
-            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE)
-            assert proc.stdout is not None
+    async def _download(self, name: str, model: Path) -> None:
+        lang, region, speaker, quality = VOICE_NAME.match(name).groups()  # type: ignore[union-attr]
+        url = f"{VOICES_URL}/{lang}/{lang}_{region}/{speaker}/{quality}/{name}.onnx"
+        self.folder.mkdir(parents=True, exist_ok=True)
+        for suffix in (".onnx.json", ".onnx"):  # the model last: its presence marks a finished download
+            target = model.with_suffix(suffix)
             try:
-                while True:
-                    self._chunks.put_nowait(np.frombuffer(await proc.stdout.readexactly(CHUNK * 2), np.int16))
-            except asyncio.IncompleteReadError:
-                # Usually the mic was unplugged, or a Bluetooth one went out of range.
-                log.warning("microphone stopped (pacat exit code %s); retrying in 10 s", await proc.wait())
-            await asyncio.sleep(10)
+                response = await self.http.get(url.removesuffix(".onnx") + suffix, follow_redirects=True, timeout=300)
+                response.raise_for_status()
+            except httpx.HTTPError as e:
+                raise VoiceError(f"Couldn't download the Piper voice {name}") from e
+            partial = target.with_name(target.name + ".part")
+            partial.write_bytes(response.content)
+            partial.rename(target)
+        log.info("downloaded Piper voice %s", name)
 
-    async def _converse(self) -> None:
-        while True:
-            audio = await self._hear()
-            assert audio is not None  # _hear only gives up when given a patience
-            try:
-                command = addressed(await self._transcribe(audio), self.wake_word)
-                if command is None:  # not talking to Ivy; the transcript isn't logged, it's room talk
-                    continue
-                if not command:  # just "Ivy", then a pause
-                    command = await self._listen_again()
-                while command:
-                    log.info("heard request: %s", command)
-                    reply = await self.agent.handle(CHAT_KEY, command)
-                    # Out loud, the chat's "Should I do this? • ... Reply yes" becomes one short question.
-                    asks = self.agent.pending_descriptions(CHAT_KEY)
-                    await self.say(question(asks) if asks else reply)
-                    command = await self._listen_again() if asks else ""
-            except Exception:
-                # One failed request must not stop the speaker from listening.
-                log.exception("voice request failed")
-            self._flush()  # drop what the mic heard meanwhile, including Ivy's own voice
 
-    async def _hear(self, patience: int | None = None) -> np.ndarray | None:
-        """Record the next sentence, until END_SILENCE of quiet. With a patience (in chunks),
-        give up and return None if nobody starts speaking by then."""
-        chunks: list[np.ndarray] = []
-        waited = 0
-        while True:
-            chunks.append(await self._chunks.get())
-            if len(chunks) % VAD_EVERY:
-                continue
-            audio = np.concatenate(chunks)
-            end = speech_end(audio)
-            if end is None:
-                waited += VAD_EVERY
-                if patience is not None and waited >= patience:
-                    return None
-                chunks = chunks[-LEAD_CHUNKS:]
-            elif len(audio) - end > END_SILENCE or len(chunks) >= MAX_CHUNKS:
-                return audio
+KOKORO_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
+KOKORO_FILES = ("voices-v1.0.bin", "kokoro-v1.0.onnx")  # the model last: its presence marks a finished download
+KOKORO_VOICE = "af_heart"  # American English; chosen by ear over Piper's voices for the speaker
 
-    async def _listen_again(self) -> str:
-        """Chime, then hear the next thing said, with no wake word needed."""
-        await self._play(CHIME, RATE)
-        self._flush()
-        audio = await self._hear(patience=NO_REPLY_CHUNKS)
-        return await self._transcribe(audio) if audio is not None else ""
 
-    async def _transcribe(self, audio: np.ndarray) -> str:
-        def transcribe() -> str:
-            segments, _ = self.whisper.transcribe(
-                audio.astype(np.float32) / 32768, language="en", vad_filter=True, initial_prompt=self.hint
+class Kokoro:
+    """The speaker's voice: Kokoro, which sounds far more natural than Piper at a few times the CPU."""
+
+    def __init__(self, folder: Path, http: httpx.AsyncClient) -> None:
+        self.folder = folder
+        self.http = http
+        self._model: object | None = None  # a kokoro_onnx.Kokoro, imported lazily: it pulls in onnxruntime
+        self._lock = asyncio.Lock()
+
+    async def warm(self) -> None:
+        await self._load()
+
+    async def speak(self, text: str) -> bytes:
+        """The text as a WAV file."""
+        model = await self._load()
+
+        def run() -> bytes:
+            audio, rate = model.create(text[:MAX_SPEECH], voice=KOKORO_VOICE, lang="en-us")  # type: ignore[attr-defined]
+            out = io.BytesIO()
+            with wave.open(out, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(rate)
+                wav.writeframes((audio.clip(-1, 1) * 32767).astype("int16").tobytes())
+            return out.getvalue()
+
+        return await asyncio.to_thread(run)
+
+    async def _load(self) -> object:
+        async with self._lock:
+            if self._model is None:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                for name in KOKORO_FILES:
+                    if not (self.folder / name).exists():
+                        await self._download(name)
+                from kokoro_onnx import Kokoro as KokoroModel
+
+                voices, model = (str(self.folder / name) for name in KOKORO_FILES)
+                self._model = await asyncio.to_thread(KokoroModel, model, voices)
+                log.info("Kokoro voice %s loaded", KOKORO_VOICE)
+            return self._model
+
+    async def _download(self, name: str) -> None:
+        partial = self.folder / f"{name}.part"
+        try:
+            # Streamed: the model is 311 MB.
+            async with self.http.stream("GET", f"{KOKORO_URL}/{name}", follow_redirects=True, timeout=300) as response:
+                response.raise_for_status()
+                with partial.open("wb") as f:
+                    async for block in response.aiter_bytes():
+                        f.write(block)
+        except httpx.HTTPError as e:
+            raise VoiceError(f"Couldn't download Kokoro's {name}") from e
+        partial.rename(self.folder / name)
+        log.info("downloaded Kokoro's %s", name)
+
+
+class Whisper:
+    """Speech to text for voice notes, on the server: no quota, and the audio stays home."""
+
+    def __init__(self, folder: Path, model: str = WHISPER_MODEL, device: str = "cpu") -> None:
+        self.folder = folder
+        self.name = model
+        self.device = device
+        self._model: object | None = None  # a faster_whisper.WhisperModel, imported lazily: it's heavy
+        self._lock = asyncio.Lock()
+
+    async def warm(self) -> None:
+        await self._load()
+
+    async def transcribe(self, audio: bytes) -> str:
+        """The words in an audio file (any format FFmpeg reads, e.g. a Telegram OGG voice note)."""
+        model = await self._load()
+        try:
+            return await asyncio.to_thread(_transcribe, model, audio)
+        except av.error.FFmpegError as e:
+            raise VoiceError("Couldn't read that audio") from e
+
+    async def listen(self, audio: "np.ndarray", hint: str | None) -> tuple[str, float]:
+        """English words in 16 kHz mono PCM from a microphone; `hint` primes names like the wake word.
+        Also returns the first segment's average log probability (0 is sure; below -1 is a guess)."""
+        model = await self._load()
+
+        def run() -> tuple[str, float]:
+            segments, _ = model.transcribe(  # type: ignore[attr-defined]
+                audio.astype("float32") / 32768, language="en", vad_filter=True, initial_prompt=hint
             )
-            return " ".join(s.text.strip() for s in segments).strip()
+            segments = list(segments)
+            text = " ".join(s.text.strip() for s in segments).strip()
+            return text, segments[0].avg_logprob if segments else 0.0
 
-        return await asyncio.to_thread(transcribe)
+        return await asyncio.to_thread(run)
 
-    async def _play(self, pcm: bytes, rate: int) -> None:
-        cmd = ["pacat", "--playback", "--raw", "--format=s16le", f"--rate={rate}", "--channels=1", *self.sink]
-        async with self._speaker:
-            proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.PIPE)
-            await proc.communicate(pcm)
+    async def _load(self) -> object:
+        async with self._lock:
+            if self._model is None:
+                from faster_whisper import WhisperModel
 
-    def _flush(self) -> None:
-        while not self._chunks.empty():
-            self._chunks.get_nowait()
+                if self.device == "cuda":
+                    _load_cuda_libraries()
+                self._model = await asyncio.to_thread(
+                    WhisperModel, self.name, device=self.device, download_root=str(self.folder),
+                    compute_type="int8_float16" if self.device == "cuda" else "int8",
+                )
+                log.info("Whisper model %s loaded on the %s", self.name, self.device)
+            return self._model
+
+
+def _load_cuda_libraries() -> None:
+    """CTranslate2 opens CUDA 12's cuBLAS and cuDNN by name, whatever CUDA the system has. The gpu
+    extra installs them as wheels, outside the loader's search path, so they're loaded here first."""
+    import ctypes
+
+    import nvidia.cublas
+    import nvidia.cudnn
+
+    for package, names in ((nvidia.cublas, ("libcublasLt.so.12", "libcublas.so.12")), (nvidia.cudnn, ("libcudnn.so.9",))):
+        for name in names:
+            ctypes.CDLL(str(Path(next(iter(package.__path__))) / "lib" / name), mode=ctypes.RTLD_GLOBAL)
+
+
+def _transcribe(model: object, audio: bytes) -> str:
+    segments, _ = model.transcribe(io.BytesIO(audio), beam_size=1)  # type: ignore[attr-defined]
+    return " ".join(segment.text.strip() for segment in segments).strip()
+
+
+def voice_note(wav: bytes) -> bytes:
+    """WAV to OGG Opus, the format Telegram plays as a voice note."""
+    out = io.BytesIO()
+    with av.open(io.BytesIO(wav)) as source, av.open(out, "w", format="ogg") as target:
+        stream = target.add_stream("libopus", rate=48000)
+        stream.layout = "mono"
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
+        for frame in source.decode(audio=0):
+            for resampled in resampler.resample(frame):
+                for packet in stream.encode(resampled):
+                    target.mux(packet)
+        for packet in stream.encode(None):
+            target.mux(packet)
+    return out.getvalue()
+
+
+def _synthesize(voice: object, text: str) -> bytes:
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        voice.synthesize_wav(text, wav)  # type: ignore[attr-defined]
+    return out.getvalue()

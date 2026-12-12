@@ -1,27 +1,59 @@
+import asyncio
+from pathlib import Path
+
+import httpx
 import pytest
 
-from homebot.voice import addressed, question
+from homebot.voice import KOKORO_URL, VOICES_URL, Kokoro, Piper, VoiceError
 
 
-@pytest.mark.parametrize(
-    ("text", "command"),
-    [
-        ("Ivy, turn on the bedroom light.", "turn on the bedroom light."),
-        ("Hey Ivy what time is it", "what time is it"),
-        ("Hi Ivy. It was hand blocking.", "It was hand blocking."),
-        ("okay, ivy... lights off", "lights off"),
-        ("Ivy.", ""),
-        # Not talking to Ivy: room talk, a mention mid-sentence, or a near miss.
-        ("I return on the bedroom light.", None),
-        ("I told Ivy to turn the light on", None),
-        ("The light is the light.", None),
-        ("Ivyleague results are out", None),
-        ("", None),
-    ],
-)
-def test_addressed(text: str, command: str | None) -> None:
-    assert addressed(text, "ivy") == command
+def test_voice_names_are_checked() -> None:
+    with pytest.raises(ValueError, match="must be Piper voice names"):
+        Piper(Path("."), ("en_US-lessac-medium", "../../etc/passwd"), httpx.AsyncClient())
 
 
-def test_confirmations_are_one_short_question() -> None:
-    assert question(["Pause ad blocking for 1 minute"]) == "Do you want to pause ad blocking for 1 minute?"
+def test_only_the_servers_voices_can_be_asked_for() -> None:
+    piper = Piper(Path("."), ("en_US-lessac-medium",), httpx.AsyncClient())
+    with pytest.raises(ValueError, match="isn't one of this server's voices"):
+        asyncio.run(piper.speak("hi", "en_GB-alan-medium"))
+
+
+def test_downloads_the_model_from_the_pinned_collection(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, content=b"data")
+
+    piper = Piper(tmp_path, ("en_GB-jenny_dioco-medium",), httpx.AsyncClient(transport=httpx.MockTransport(answer)))
+    asyncio.run(piper._download("en_GB-jenny_dioco-medium", tmp_path / "en_GB-jenny_dioco-medium.onnx"))
+    base = f"{VOICES_URL}/en/en_GB/jenny_dioco/medium/en_GB-jenny_dioco-medium"
+    assert seen == [f"{base}.onnx.json", f"{base}.onnx"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["en_GB-jenny_dioco-medium.onnx", "en_GB-jenny_dioco-medium.onnx.json"]
+
+
+def test_a_failed_download_leaves_no_model_behind(tmp_path: Path) -> None:
+    piper = Piper(tmp_path, ("en_US-lessac-medium",), httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(404))))
+    with pytest.raises(VoiceError, match="Couldn't download"):
+        asyncio.run(piper.speak("hi"))
+    assert not (tmp_path / "en_US-lessac-medium.onnx").exists()
+
+
+def test_kokoro_downloads_its_files_once_complete(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, content=b"data")
+
+    kokoro = Kokoro(tmp_path, httpx.AsyncClient(transport=httpx.MockTransport(answer)))
+    asyncio.run(kokoro._download("kokoro-v1.0.onnx"))
+    assert seen == [f"{KOKORO_URL}/kokoro-v1.0.onnx"]
+    assert [p.name for p in tmp_path.iterdir()] == ["kokoro-v1.0.onnx"]
+
+
+def test_a_failed_kokoro_download_leaves_no_model_behind(tmp_path: Path) -> None:
+    kokoro = Kokoro(tmp_path, httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(404))))
+    with pytest.raises(VoiceError, match="Couldn't download"):
+        asyncio.run(kokoro.speak("hi"))
+    assert not (tmp_path / "kokoro-v1.0.onnx").exists()
